@@ -130,7 +130,7 @@ def index():
 
 # ----- credentials / status -----
 CRED_KEYS = ["twitch_client_id", "twitch_client_secret", "google_client_id", "google_client_secret",
-             "meta_app_id", "meta_app_secret"]
+             "meta_app_id", "meta_app_secret", "meta_config_id"]
 
 @app.get("/api/status")
 def status():
@@ -509,18 +509,25 @@ def google_cb(code: str = None, state: str = None, error: str = None):
 @app.get("/auth/meta")
 def meta_login():
     cr = kv_get("creds", {})
-    if not cr.get("meta_app_id"):
-        raise HTTPException(400, "Add Meta credentials first")
+    if not all(cr.get(key) for key in ("meta_app_id", "meta_app_secret", "meta_config_id")):
+        raise HTTPException(400, "Add the Meta App ID, App Secret, and Facebook Login for Business configuration ID in Accounts first")
     st = secrets.token_urlsafe(16); oauth_states.add(st)
-    q = urlencode({"client_id": cr["meta_app_id"], "redirect_uri": f"{BASE}/auth/meta/callback", "state": st,
-                   "scope": "pages_show_list,pages_manage_posts,pages_read_engagement,instagram_basic,"
-                            "pages_read_user_content,instagram_content_publish"})
+    q = urlencode({"client_id": cr["meta_app_id"], "redirect_uri": f"{BASE}/auth/meta/callback",
+                   "response_type": "code", "state": st, "config_id": cr["meta_config_id"]})
     return RedirectResponse(f"https://www.facebook.com/v21.0/dialog/oauth?{q}")
 
 @app.get("/auth/meta/callback")
-def meta_cb(code: str, state: str):
-    if state not in oauth_states: raise HTTPException(400, "bad state")
+def meta_cb(code: str = None, state: str = None, error: str = None, error_description: str = None):
+    if not state or state not in oauth_states:
+        raise HTTPException(400, "Meta authorization state is missing or expired. Please try connecting again.")
     oauth_states.discard(state)
+    if error:
+        detail = f"Meta authorization failed ({error})"
+        if error_description:
+            detail += f": {error_description[:300]}"
+        raise HTTPException(400, detail)
+    if not code:
+        raise HTTPException(400, "Meta did not return an authorization code. Please try connecting again.")
     cr = kv_get("creds", {})
     base = {"client_id": cr["meta_app_id"], "client_secret": cr["meta_app_secret"]}
     t = requests.get(f"{G}/oauth/access_token", params={**base, "code": code,

@@ -317,11 +317,11 @@
         </div>
       </div>
       <div class="card">
-        <h2>Facebook Page + Instagram</h2><small>Meta developer app. Redirect URI: <code id="r_m"></code>. Instagram
-          must be a Business/Creator account linked to the Page.</small>
+        <h2>Facebook Page + Instagram</h2><small>Meta Business app with a Facebook Login for Business <b>User access token</b> configuration. Add this redirect URI to that configuration: <code id="r_m"></code>. Instagram must be a Business/Creator account linked to the Page.</small>
         <div class="grid">
           <div><label>App ID</label><input type="text" id="c_meta_app_id"></div>
           <div><label>App secret</label><input type="password" id="c_meta_app_secret"></div>
+          <div><label>Facebook Login for Business configuration ID</label><input type="text" id="c_meta_config_id"></div>
         </div>
         <div class="row" style="margin-top:12px"><button class="g"
             onclick="saveCreds().then(()=>location='/auth/meta')">Connect Facebook / Instagram</button>
@@ -427,7 +427,7 @@
     async function addStreamer() { $('serr').textContent = ''; try { await api('/api/streamers', 'POST', { login: $('newlogin').value, permission: $('newperm').checked }); $('newlogin').value = ''; loadStreamers() } catch (e) { $('serr').textContent = e.message } }
     const setPerm = (l, v) => api('/api/streamers/' + l, 'PATCH', { permission: v });
     const delS = async l => { await api('/api/streamers/' + l, 'DELETE'); loadStreamers() };
-    const CK = ['twitch_client_id', 'twitch_client_secret', 'google_client_id', 'google_client_secret', 'meta_app_id', 'meta_app_secret'];
+    const CK = ['twitch_client_id', 'twitch_client_secret', 'google_client_id', 'google_client_secret', 'meta_app_id', 'meta_app_secret', 'meta_config_id'];
     async function saveCreds() { const b = {}; CK.forEach(k => b[k] = $('c_' + k).value); await api('/api/credentials', 'PUT', b); CK.forEach(k => $('c_' + k).value = '') }
     const selectPage = async () => { if ($('pagesel').value) { await api('/api/meta/select', 'POST', { page_id: $('pagesel').value }); refresh() } };
     const disc = async w => { await api('/api/disconnect/' + w, 'POST'); refresh() };

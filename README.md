@@ -22,8 +22,12 @@ authorized redirect URI in Google Cloud, then open http://localhost:8011.
 - **Twitch**: create an app at dev.twitch.tv/console, paste Client ID and secret.
 - **YouTube**: Google Cloud project, enable YouTube Data API v3, create an OAuth *Web* client,
   add the redirect URI shown in the app, paste ID and secret, click Connect YouTube.
-- **Facebook + Instagram**: Meta developer app, add the redirect URI shown in the app. The Instagram
-  account must be Business/Creator and linked to your Page. Click Connect, then pick the Page.
+- **Facebook + Instagram**: Create a Meta Business app and a Facebook Login for Business
+  configuration using a **User access token**. Enable `pages_show_list`, `pages_manage_posts`,
+  `pages_read_engagement`, `pages_read_user_content`, `instagram_basic`, and
+  `instagram_content_publish` in the configuration, and add the callback URI shown under Accounts.
+  Ensure each permission is Ready for testing. Enter the App ID, App Secret, and configuration ID,
+  connect, then select your Page. Instagram must be a linked Business/Creator account.
 - Credentials are stored in `clipbot.db` on your machine. Keep it private and don't expose the app
   to the internet: it has no login.
 
