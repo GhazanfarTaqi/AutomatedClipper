@@ -7,6 +7,17 @@ Local web app: manage streamers, connect YouTube / Facebook / Instagram, and run
 2. `uvicorn app:app --host 127.0.0.1 --port 8000`
 3. Open http://localhost:8000
 
+If port 8000 is already used by another app, set the OAuth base URL to the
+same port you run ClipBot on. For example, in PowerShell:
+
+```powershell
+$env:CLIPBOT_BASE_URL = "http://localhost:8011"
+uvicorn app:app --host 127.0.0.1 --port 8011
+```
+
+In that case, register `http://localhost:8011/auth/google/callback` as the
+authorized redirect URI in Google Cloud, then open http://localhost:8011.
+
 ## First-time setup (Accounts tab)
 - **Twitch**: create an app at dev.twitch.tv/console, paste Client ID and secret.
 - **YouTube**: Google Cloud project, enable YouTube Data API v3, create an OAuth *Web* client,
@@ -21,8 +32,16 @@ Local web app: manage streamers, connect YouTube / Facebook / Instagram, and run
   Unticked streamers are never clipped.
 - **Settings tab**: game filter, min views, clip length, platforms, YouTube visibility, auto-run interval.
 - **Dashboard**: "Run now" or enable auto-run; the activity log and recent posts update live.
+- **Videos tab**: upload a video you own or may edit, choose **Transcribe & suggest clips**, select or
+  adjust a timestamp range, render and review the vertical preview, then click **Approve & post**.
+- **AI settings**: add a Groq API key and choose chat and transcription model IDs. The default models
+  are `openai/gpt-oss-20b` and `whisper-large-v3-turbo`; the key is stored locally in `clipbot.db`.
+  The video stays on this machine, but its audio and timestamped transcript are sent to Groq when you
+  start analysis. The app does not post without the explicit approval button.
 
 ## Notes
 - Auto-run only works while the app is running. For 24/7 use, host it on a small VPS behind a login or VPN.
 - YouTube forces uploads to private until Google audits your API project.
 - Instagram Reels posting uses resumable upload; in development mode it works for your own account.
+- Uploaded source videos and rendered previews are stored in `video_uploads/` until you delete them
+  from the Videos tab. Upload limit: 2 GB and four hours per video.

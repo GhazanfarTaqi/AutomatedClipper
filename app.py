@@ -1,18 +1,29 @@
 """ClipBot dashboard: FastAPI backend. Run: uvicorn app:app --host 127.0.0.1 --port 8000"""
-import json, secrets, sqlite3, subprocess, sys, threading, time, datetime as dt
+import json, math, mimetypes, os, secrets, shutil, sqlite3, subprocess, sys, threading, time, uuid, datetime as dt
 from pathlib import Path
 from urllib.parse import urlencode
 import requests
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from apscheduler.schedulers.background import BackgroundScheduler
+import ai_video
 
 ROOT = Path(__file__).parent
 DB = ROOT / "clipbot.db"
 OUT = ROOT / "out"; OUT.mkdir(exist_ok=True)
-BASE = "http://localhost:8000"
+VIDEO_DIR = ROOT / "video_uploads"; VIDEO_DIR.mkdir(exist_ok=True)
+BASE = os.environ.get("CLIPBOT_BASE_URL", "http://localhost:8000").rstrip("/")
 G = "https://graph.facebook.com/v21.0"
 GV = "https://graph-video.facebook.com/v21.0"
+MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
+MAX_VIDEO_SECONDS = 4 * 60 * 60
+MAX_CLIP_SECONDS = 180
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
+AI_DEFAULTS = {
+    "provider": "groq",
+    "chat_model": ai_video.CHAT_MODEL_DEFAULT,
+    "transcription_model": ai_video.TRANSCRIBE_MODEL_DEFAULT,
+}
 
 DEFAULTS = {
     "game_name": "Grand Theft Auto VI", "lookback_hours": 6, "min_views": 50, "max_seconds": 60,
@@ -28,7 +39,12 @@ def db():
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS streamers(login TEXT PRIMARY KEY, name TEXT, avatar TEXT, permission INT DEFAULT 0);
     CREATE TABLE IF NOT EXISTS posted(clip_id TEXT PRIMARY KEY, streamer TEXT, title TEXT, yt TEXT, fb TEXT, ig TEXT, ts TEXT);
-    CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, msg TEXT);""")
+    CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, msg TEXT);
+    CREATE TABLE IF NOT EXISTS media_jobs(
+        id TEXT PRIMARY KEY, original_name TEXT, extension TEXT, duration REAL,
+        status TEXT, transcript TEXT, candidates TEXT, error TEXT,
+        preview_start REAL, preview_end REAL, post_results TEXT, created_at TEXT
+    );""")
     return c
 
 def kv_get(k, default=None):
@@ -43,6 +59,47 @@ def kv_set(k, v):
 def settings():
     return {**DEFAULTS, **kv_get("settings", {})}
 
+def ai_config():
+    return {**AI_DEFAULTS, **kv_get("ai_settings", {})}
+
+def ai_api_key():
+    return kv_get("ai_api_key", "") or ""
+
+def media_job(video_id):
+    if not video_id or not all(ch in "0123456789abcdef" for ch in video_id.lower()):
+        raise HTTPException(404, "Video not found")
+    with db() as c:
+        row = c.execute("SELECT * FROM media_jobs WHERE id=?", (video_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Video not found")
+    return dict(row)
+
+def media_video_path(job):
+    return VIDEO_DIR / f"{job['id']}{job['extension']}"
+
+def media_preview_path(video_id):
+    return VIDEO_DIR / f"{video_id}_preview.mp4"
+
+def update_media_job(video_id, **fields):
+    allowed = {"status", "transcript", "candidates", "error", "preview_start", "preview_end", "post_results"}
+    if not fields or any(key not in allowed for key in fields):
+        raise ValueError("Invalid media job update")
+    assignments = ", ".join(f"{key}=?" for key in fields)
+    values = [json.dumps(value) if key in {"transcript", "candidates", "post_results"} and value is not None else value
+              for key, value in fields.items()]
+    with db() as c:
+        c.execute(f"UPDATE media_jobs SET {assignments} WHERE id=?", (*values, video_id))
+
+def media_job_response(job):
+    return {
+        "id": job["id"], "original_name": job["original_name"], "duration": job["duration"],
+        "status": job["status"], "transcript": json.loads(job["transcript"] or "[]"),
+        "candidates": json.loads(job["candidates"] or "[]"), "error": job["error"],
+        "preview_ready": media_preview_path(job["id"]).is_file(),
+        "preview_start": job["preview_start"], "preview_end": job["preview_end"],
+        "post_results": json.loads(job["post_results"] or "{}"), "created_at": job["created_at"],
+    }
+
 def log(msg):
     print(msg)
     with db() as c:
@@ -53,6 +110,8 @@ app = FastAPI()
 sched = BackgroundScheduler()
 run_lock = threading.Lock()
 oauth_states = set()
+media_analysis_lock = threading.Lock()
+active_media_analysis = set()
 
 @app.on_event("startup")
 def _start():
@@ -104,6 +163,244 @@ async def put_settings(req: Request):
     kv_set("settings", {k: body[k] for k in DEFAULTS if k in body})
     reschedule()
     return settings()
+
+# ----- AI configuration and user-supplied videos -----
+@app.get("/api/ai/settings")
+def get_ai_settings():
+    return {**ai_config(), "api_key_set": bool(ai_api_key())}
+
+@app.put("/api/ai/settings")
+async def put_ai_settings(req: Request):
+    body = await req.json()
+    config = ai_config()
+    provider = body.get("provider", config["provider"])
+    if provider != "groq":
+        raise HTTPException(400, "Only Groq is currently supported")
+    config["provider"] = provider
+    for key in ("chat_model", "transcription_model"):
+        if key in body:
+            value = str(body[key]).strip()
+            if not value or len(value) > 160 or any(ord(char) < 33 for char in value):
+                raise HTTPException(400, f"Enter a valid {key.replace('_', ' ')}")
+            config[key] = value
+    kv_set("ai_settings", config)
+
+    if body.get("clear_api_key"):
+        kv_set("ai_api_key", "")
+    elif "api_key" in body and str(body["api_key"]).strip():
+        kv_set("ai_api_key", str(body["api_key"]).strip())
+    return get_ai_settings()
+
+@app.post("/api/ai/test")
+def test_ai_connection():
+    key = ai_api_key()
+    if not key:
+        raise HTTPException(400, "Save a Groq API key first")
+    config = ai_config()
+    try:
+        reply = ai_video.test_chat_model(key, config["chat_model"])
+    except (requests.RequestException, RuntimeError) as exc:
+        raise HTTPException(502, f"Groq connection test failed: {str(exc)[:500]}") from exc
+    return {"ok": True, "model": config["chat_model"], "reply": str(reply)[:120]}
+
+@app.get("/api/videos")
+def list_videos():
+    with db() as c:
+        rows = c.execute("SELECT * FROM media_jobs ORDER BY created_at DESC LIMIT 20").fetchall()
+    return [{
+        "id": row["id"], "original_name": row["original_name"], "duration": row["duration"],
+        "status": row["status"], "error": row["error"], "created_at": row["created_at"],
+        "preview_ready": media_preview_path(row["id"]).is_file(),
+    } for row in rows]
+
+@app.post("/api/videos")
+async def upload_video(file: UploadFile = File(...)):
+    original_name = Path(file.filename or "video").name[:255]
+    extension = Path(original_name).suffix.lower()
+    if extension not in VIDEO_EXTENSIONS:
+        raise HTTPException(415, "Upload an MP4, MOV, M4V, MKV, or WebM video")
+
+    video_id = uuid.uuid4().hex
+    destination = VIDEO_DIR / f"{video_id}{extension}"
+    size = 0
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_VIDEO_BYTES:
+                    raise HTTPException(413, "Video exceeds the 2 GB upload limit")
+                output.write(chunk)
+        if not size:
+            raise HTTPException(400, "The uploaded video is empty")
+        try:
+            duration = ai_video.probe_duration(destination)
+        except (RuntimeError, subprocess.SubprocessError) as exc:
+            raise HTTPException(415, f"Could not read this video: {str(exc)[:300]}") from exc
+        if duration > MAX_VIDEO_SECONDS:
+            raise HTTPException(413, "Videos longer than four hours are not supported")
+        with db() as c:
+            c.execute(
+                "INSERT INTO media_jobs(id,original_name,extension,duration,status,transcript,candidates,error,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (video_id, original_name, extension, duration, "uploaded", "[]", "[]", None,
+                 dt.datetime.now().isoformat(timespec="seconds")),
+            )
+        return {"id": video_id, "original_name": original_name, "duration": duration, "status": "uploaded"}
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+@app.get("/api/videos/{video_id}")
+def get_video(video_id: str):
+    return media_job_response(media_job(video_id))
+
+@app.get("/api/videos/{video_id}/source")
+def get_video_source(video_id: str):
+    job = media_job(video_id)
+    path = media_video_path(job)
+    if not path.is_file():
+        raise HTTPException(404, "Uploaded video file is missing")
+    media_type = mimetypes.guess_type(job["original_name"])[0] or "application/octet-stream"
+    return FileResponse(path, media_type=media_type)
+
+@app.post("/api/videos/{video_id}/analyze")
+def analyze_uploaded_video(video_id: str):
+    job = media_job(video_id)
+    if not ai_api_key():
+        raise HTTPException(400, "Save your Groq API key in Settings before analyzing a video")
+    with media_analysis_lock:
+        if video_id in active_media_analysis:
+            raise HTTPException(409, "This video is already being analyzed")
+        active_media_analysis.add(video_id)
+    media_preview_path(video_id).unlink(missing_ok=True)
+    update_media_job(video_id, status="analyzing", transcript=[], candidates=[], error=None,
+                     preview_start=None, preview_end=None)
+    threading.Thread(target=analyze_media_job, args=(video_id,), daemon=True).start()
+    return {"started": True}
+
+def analyze_media_job(video_id):
+    work_dir = VIDEO_DIR / f"{video_id}_audio"
+    try:
+        job = media_job(video_id)
+        config = ai_config()
+        result = ai_video.analyze_video(
+            media_video_path(job), work_dir, ai_api_key(),
+            config["transcription_model"], config["chat_model"],
+        )
+        update_media_job(video_id, status="ready", transcript=result["transcript"],
+                         candidates=result["candidates"], error=None)
+        log(f"AI analysis ready for video {video_id[:8]} ({len(result['candidates'])} clip suggestions)")
+    except Exception as exc:
+        message = str(exc)[:1000] or type(exc).__name__
+        update_media_job(video_id, status="error", error=message)
+        log(f"AI analysis failed for video {video_id[:8]}: {message}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        with media_analysis_lock:
+            active_media_analysis.discard(video_id)
+
+def validate_clip_range(job, body):
+    try:
+        start, end = float(body["start"]), float(body["end"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "Enter valid clip start and end times")
+    if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+        raise HTTPException(400, "Clip end time must be after its start time")
+    if end > job["duration"] or end - start > MAX_CLIP_SECONDS:
+        raise HTTPException(400, f"Clip must be within the video and no longer than {MAX_CLIP_SECONDS} seconds")
+    return round(start, 2), round(end, 2)
+
+@app.post("/api/videos/{video_id}/preview")
+async def preview_video_clip(video_id: str, req: Request):
+    job = media_job(video_id)
+    if job["status"] not in ("ready", "posted"):
+        raise HTTPException(409, "Wait until transcription and suggestions finish first")
+    start, end = validate_clip_range(job, await req.json())
+    destination = media_preview_path(video_id)
+    try:
+        ai_video.render_vertical_clip(media_video_path(job), destination, start, end)
+    except (RuntimeError, subprocess.SubprocessError) as exc:
+        raise HTTPException(500, f"Could not render preview: {str(exc)[:500]}") from exc
+    update_media_job(video_id, status="previewed", preview_start=start, preview_end=end)
+    return {"ok": True, "duration": round(end - start, 2), "url": f"/api/videos/{video_id}/preview"}
+
+@app.get("/api/videos/{video_id}/preview")
+def get_video_preview(video_id: str):
+    media_job(video_id)
+    path = media_preview_path(video_id)
+    if not path.is_file():
+        raise HTTPException(404, "Render a preview first")
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+@app.post("/api/videos/{video_id}/post")
+async def post_approved_video_clip(video_id: str, req: Request):
+    job = media_job(video_id)
+    body = await req.json()
+    start, end = validate_clip_range(job, body)
+    if job["preview_start"] is None or abs(start - job["preview_start"]) > 0.05 or abs(end - job["preview_end"]) > 0.05:
+        raise HTTPException(409, "Render a preview of these exact times before approving the post")
+    video_path = media_preview_path(video_id)
+    if not video_path.is_file():
+        raise HTTPException(409, "The preview file is missing; render it again before posting")
+
+    title = str(body.get("title") or Path(job["original_name"]).stem)[:100]
+    description = str(body.get("description") or "")[:5000]
+    config = settings()
+    youtube = kv_get("youtube", {})
+    meta = kv_get("meta", {})
+    targets = []
+    if config["post_youtube"] and youtube.get("refresh_token"):
+        targets.append("youtube")
+    if config["post_facebook"] and meta.get("page_id"):
+        targets.append("facebook")
+    if config["post_instagram"] and meta.get("ig_id"):
+        targets.append("instagram")
+    if not targets:
+        raise HTTPException(400, "Enable and connect at least one posting platform in Settings and Accounts")
+
+    all_post_results = json.loads(job["post_results"] or "{}")
+    range_key = f"{start:.2f}-{end:.2f}"
+    previous_results = all_post_results.get(range_key, {})
+    targets = [target for target in targets if not previous_results.get(target, {}).get("ok")]
+    if not targets:
+        return {"ok": True, "results": previous_results, "message": "This segment has already been posted to all enabled platforms."}
+
+    results = dict(previous_results)
+    for target in targets:
+        try:
+            if target == "youtube":
+                result = post_youtube(video_path, title, description, config["youtube_privacy"])
+            elif target == "facebook":
+                result = post_facebook(video_path, title, description)
+            else:
+                result = post_instagram(video_path, f"{title}\n{description}".strip())
+            results[target] = {"ok": True, "id": result}
+        except Exception as exc:
+            results[target] = {"ok": False, "error": str(exc)[:500]}
+        log(f"Video clip {video_id[:8]} {target}: {'posted' if results[target]['ok'] else 'failed'}")
+
+    posted_any = any(result["ok"] for result in results.values())
+    all_post_results[range_key] = results
+    update_media_job(video_id, status="posted" if posted_any else "previewed", post_results=all_post_results)
+    return {"ok": posted_any, "results": results}
+
+@app.delete("/api/videos/{video_id}")
+def delete_uploaded_video(video_id: str):
+    job = media_job(video_id)
+    with media_analysis_lock:
+        if video_id in active_media_analysis:
+            raise HTTPException(409, "Cannot delete a video while it is being analyzed")
+    media_video_path(job).unlink(missing_ok=True)
+    media_preview_path(video_id).unlink(missing_ok=True)
+    shutil.rmtree(VIDEO_DIR / f"{video_id}_audio", ignore_errors=True)
+    with db() as c:
+        c.execute("DELETE FROM media_jobs WHERE id=?", (video_id,))
+    return {"ok": True}
 
 # ----- streamers -----
 def twitch_headers():
@@ -160,15 +457,51 @@ def google_login():
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{q}")
 
 @app.get("/auth/google/callback")
-def google_cb(code: str, state: str):
-    if state not in oauth_states: raise HTTPException(400, "bad state")
+def google_cb(code: str = None, state: str = None, error: str = None):
+    if not state or state not in oauth_states:
+        raise HTTPException(400, "Google authorization state is missing or expired. Please try connecting again.")
     oauth_states.discard(state)
+    if error:
+        raise HTTPException(400, f"Google authorization was not completed ({error}). Please try connecting again.")
+    if not code:
+        raise HTTPException(400, "Google did not return an authorization code. Please try connecting again.")
+
     cr = kv_get("creds", {})
-    r = requests.post("https://oauth2.googleapis.com/token", data={
-        "code": code, "client_id": cr["google_client_id"], "client_secret": cr["google_client_secret"],
-        "redirect_uri": f"{BASE}/auth/google/callback", "grant_type": "authorization_code"}, timeout=30)
-    r.raise_for_status()
-    kv_set("youtube", {"refresh_token": r.json()["refresh_token"]})
+    if not cr.get("google_client_id") or not cr.get("google_client_secret"):
+        raise HTTPException(400, "Save both Google OAuth client ID and client secret before connecting YouTube.")
+
+    try:
+        r = requests.post("https://oauth2.googleapis.com/token", data={
+            "code": code, "client_id": cr["google_client_id"], "client_secret": cr["google_client_secret"],
+            "redirect_uri": f"{BASE}/auth/google/callback", "grant_type": "authorization_code"}, timeout=30)
+        r.raise_for_status()
+        token_data = r.json()
+    except requests.HTTPError as exc:
+        detail = "Google rejected the OAuth token exchange"
+        try:
+            provider_error = exc.response.json()
+            code = provider_error.get("error")
+            description = provider_error.get("error_description")
+            if code:
+                detail += f" ({code})"
+            if description:
+                detail += f": {description[:300]}"
+        except (AttributeError, ValueError):
+            pass
+        log(detail)
+        raise HTTPException(502, f"{detail}. Check the Google OAuth client ID/secret and exact redirect URI.") from exc
+    except (requests.RequestException, ValueError) as exc:
+        log(f"Google OAuth token exchange failed ({type(exc).__name__})")
+        raise HTTPException(502, "Google token exchange failed due to a network or invalid JSON response. Check the server connection and try again.") from exc
+
+    # Google may omit refresh_token on a later authorization. Keep the existing
+    # token rather than replacing it with an unusable empty connection.
+    previous = kv_get("youtube", {})
+    refresh_token = token_data.get("refresh_token") or previous.get("refresh_token")
+    if not refresh_token:
+        raise HTTPException(400, "Google did not provide a refresh token. Revoke this app's access in your Google Account, then connect again and approve offline access.")
+
+    kv_set("youtube", {"refresh_token": refresh_token})
     log("YouTube connected")
     return RedirectResponse("/#accounts")
 

@@ -246,6 +246,57 @@
       </div>
     </section>
 
+    <section id="videos" class="hide">
+      <div class="card">
+        <h2>Upload a video to find clips</h2>
+        <p class="mut">Upload a video you own or have permission to edit. ClipBot transcribes its audio, asks your configured AI to suggest moments, then waits for you to preview and approve each post.</p>
+        <div class="row">
+          <input type="file" id="video_file" accept="video/mp4,video/quicktime,video/x-m4v,video/x-matroska,video/webm,.mp4,.mov,.m4v,.mkv,.webm" style="flex:1">
+          <button class="b" onclick="uploadVideo()">Upload video</button>
+        </div>
+        <small>MP4, MOV, M4V, MKV or WebM; maximum 2 GB and 4 hours. Audio is sent to Groq when you choose Analyze.</small>
+        <div id="video_error" style="color:var(--bad);margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h2>Recent uploads</h2>
+        <div id="video_list" class="mut">No videos uploaded yet</div>
+      </div>
+      <div class="card hide" id="video_workflow">
+        <div class="row">
+          <h2 id="video_name" class="sp"></h2>
+          <button class="g" onclick="deleteVideo()">Delete video</button>
+        </div>
+        <div id="video_status" class="mut"></div>
+        <video id="source_video" class="hide" controls preload="metadata" style="width:100%;max-height:420px;margin-top:12px"></video>
+        <div class="row" style="margin-top:12px">
+          <button class="b" id="analyze_btn" onclick="analyzeVideo()">Transcribe & suggest clips</button>
+          <span class="mut">AI suggestions are starting points; review them before posting.</span>
+        </div>
+        <div id="candidate_list" style="margin-top:12px"></div>
+        <details id="transcript_details" class="hide" style="margin-top:12px">
+          <summary>Timestamped transcript</summary>
+          <pre id="transcript_text" style="margin-top:8px"></pre>
+        </details>
+      </div>
+      <div class="card hide" id="clip_editor">
+        <h2>Adjust and preview a clip</h2>
+        <small>Choose an AI suggestion above or enter times yourself. Maximum clip length: 180 seconds.</small>
+        <div class="grid">
+          <div><label>Start time (seconds)</label><input id="clip_start" type="number" min="0" step="0.1"></div>
+          <div><label>End time (seconds)</label><input id="clip_end" type="number" min="0" step="0.1"></div>
+          <div><label>Post title</label><input id="clip_title" type="text" maxlength="100"></div>
+          <div><label>Description / caption</label><input id="clip_description" type="text" maxlength="5000"></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="b" id="preview_btn" onclick="renderClipPreview()">Render vertical preview</button>
+          <button class="b" id="post_clip_btn" onclick="postApprovedClip()" disabled>Approve & post</button>
+          <span id="clip_message" class="mut"></span>
+        </div>
+        <video id="preview_video" class="hide" controls preload="metadata" style="width:100%;max-height:420px;margin-top:12px"></video>
+        <div id="post_result" style="margin-top:8px"></div>
+      </div>
+    </section>
+
     <section id="accounts" class="hide">
       <div class="card">
         <h2>Twitch (clip source)</h2><small>Create an app at dev.twitch.tv/console</small>
@@ -283,6 +334,24 @@
     </section>
 
     <section id="settings" class="hide">
+      <div class="card">
+        <h2>AI highlight analysis (Groq)</h2>
+        <p class="mut">The transcription model creates timestamped speech segments. The chat model reviews the transcript plus optional loudness and scene-change cues to suggest highlights. Your API key is stored locally and is never returned to the browser.</p>
+        <label>AI provider</label>
+        <select id="ai_provider"><option value="groq">Groq</option></select>
+        <div class="grid">
+          <div><label>Groq API key</label><input type="password" id="ai_api_key" autocomplete="new-password" placeholder="Paste API key to add or replace"></div>
+          <div><label>Highlight / chat model</label><input type="text" id="ai_chat_model" placeholder="openai/gpt-oss-20b"></div>
+          <div><label>Transcription model</label><input type="text" id="ai_transcription_model" placeholder="whisper-large-v3-turbo"></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="b" onclick="saveAISettings()">Save AI settings</button>
+          <button class="g" onclick="testAIConnection()">Test chat model</button>
+          <button class="g" onclick="clearAIKey()">Clear saved key</button>
+          <span id="ai_settings_status" class="mut"></span>
+        </div>
+        <small>Models are editable model IDs from Groq. Video audio/transcripts are sent to Groq only when you start analysis.</small>
+      </div>
       <div class="card">
         <h2>Clip filters</h2>
         <div class="grid">
@@ -325,7 +394,7 @@
       const r = await fetch(p, { method: m, headers: { 'Content-Type': 'application/json' }, body: b ? JSON.stringify(b) : undefined });
       if (!r.ok) { let e = ''; try { e = (await r.json()).detail } catch { } throw new Error(e || r.statusText) } return r.json()
     };
-    const TABS = ['dashboard', 'streamers', 'accounts', 'settings'];
+    const TABS = ['dashboard', 'videos', 'streamers', 'accounts', 'settings'];
     $('nav').innerHTML = TABS.map(t => `<button data-t="${t}" onclick="show('${t}')">${t[0].toUpperCase() + t.slice(1)}</button>`).join('');
     function show(t) {
       TABS.forEach(x => { $(x).classList.toggle('hide', x !== t) });
@@ -366,7 +435,139 @@
     const SK = ['game_name', 'hashtags', 'lookback_hours', 'min_views', 'max_seconds', 'max_posts_per_run', 'post_youtube', 'post_facebook', 'post_instagram', 'youtube_privacy', 'auto_run', 'interval_minutes'];
     async function loadSettings() { const s = await api('/api/settings'); SK.forEach(k => { const el = $('s_' + k); el.type === 'checkbox' ? el.checked = s[k] : el.value = s[k] }) }
     async function saveSettings() { const b = {}; SK.forEach(k => { const el = $('s_' + k); b[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value }); await api('/api/settings', 'PUT', b); alert('Saved') }
-    show((location.hash || '#dashboard').slice(1)); loadSettings(); setInterval(() => { if (!$('dashboard').classList.contains('hide')) refresh() }, 8000);
+    let activeVideoId = null, activeVideo = null, currentCandidates = [], renderedRange = null, analysisTimer = null;
+    const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    async function loadAISettings() {
+      try {
+        const s = await api('/api/ai/settings'); $('ai_provider').value = s.provider;
+        $('ai_chat_model').value = s.chat_model; $('ai_transcription_model').value = s.transcription_model;
+        $('ai_api_key').value = ''; $('ai_api_key').placeholder = s.api_key_set ? '•••••••• saved (leave blank to keep)' : 'Paste Groq API key';
+        $('ai_settings_status').textContent = s.api_key_set ? 'Groq key saved' : 'No API key saved';
+      } catch (e) { $('ai_settings_status').textContent = e.message }
+    }
+    async function saveAISettings(extra = {}) {
+      const body = { provider: $('ai_provider').value, chat_model: $('ai_chat_model').value.trim(),
+        transcription_model: $('ai_transcription_model').value.trim(), ...extra };
+      if ($('ai_api_key').value.trim()) body.api_key = $('ai_api_key').value.trim();
+      const s = await api('/api/ai/settings', 'PUT', body);
+      $('ai_api_key').value = ''; $('ai_api_key').placeholder = s.api_key_set ? '•••••••• saved (leave blank to keep)' : 'Paste Groq API key';
+      $('ai_settings_status').textContent = s.api_key_set ? 'AI settings saved; API key is set' : 'AI settings saved; add an API key to analyze videos';
+      return s;
+    }
+    async function testAIConnection() {
+      $('ai_settings_status').textContent = 'Saving settings and testing Groq…';
+      try { await saveAISettings(); const r = await api('/api/ai/test', 'POST', {});
+        $('ai_settings_status').textContent = `Connected: ${r.model} replied “${r.reply}”`;
+      } catch (e) { $('ai_settings_status').textContent = e.message }
+    }
+    async function clearAIKey() {
+      if (!confirm('Remove the saved Groq API key?')) return;
+      try { await saveAISettings({ clear_api_key: true }); $('ai_settings_status').textContent = 'Saved Groq API key removed'; }
+      catch (e) { $('ai_settings_status').textContent = e.message }
+    }
+    async function loadVideoList() {
+      try { const items = await api('/api/videos');
+        $('video_list').innerHTML = items.length ? items.map(v => `<div class="st"><span class="sp">${escapeHtml(v.original_name)}<br><small>${Math.round(v.duration)}s · ${escapeHtml(v.status)}${v.error ? ' · ' + escapeHtml(v.error) : ''}</small></span><button class="g" onclick="openVideo('${v.id}')">Open</button></div>`).join('') : 'No videos uploaded yet';
+      } catch (e) { $('video_list').textContent = e.message }
+    }
+    async function uploadVideo() {
+      $('video_error').textContent = '';
+      const file = $('video_file').files[0]; if (!file) { $('video_error').textContent = 'Choose a video first'; return }
+      const data = new FormData(); data.append('file', file);
+      try {
+        $('video_error').textContent = 'Uploading video…';
+        const response = await fetch('/api/videos', { method: 'POST', body: data });
+        const result = await response.json(); if (!response.ok) throw new Error(result.detail || response.statusText);
+        $('video_file').value = ''; $('video_error').textContent = '';
+        await openVideo(result.id); await loadVideoList();
+      } catch (e) { $('video_error').textContent = e.message }
+    }
+    async function openVideo(id) {
+      activeVideoId = id; renderedRange = null; $('post_clip_btn').disabled = true;
+      $('clip_start').value = ''; $('clip_end').value = ''; $('clip_title').value = ''; $('clip_description').value = '';
+      $('video_workflow').classList.remove('hide'); $('clip_editor').classList.add('hide');
+      $('preview_video').classList.add('hide'); $('post_result').textContent = ''; $('candidate_list').textContent = '';
+      if (analysisTimer) clearTimeout(analysisTimer);
+      await refreshVideo();
+    }
+    async function refreshVideo() {
+      if (!activeVideoId) return;
+      try {
+        const v = await api(`/api/videos/${activeVideoId}`); activeVideo = v;
+        $('video_name').textContent = v.original_name; $('video_status').textContent = `${Math.round(v.duration)} seconds · ${v.status}${v.error ? ' — ' + v.error : ''}`;
+        if ($('source_video').dataset.videoId !== activeVideoId) {
+          $('source_video').src = `/api/videos/${activeVideoId}/source`; $('source_video').dataset.videoId = activeVideoId;
+        }
+        $('source_video').classList.remove('hide'); $('analyze_btn').disabled = v.status === 'analyzing';
+        if (v.status === 'analyzing') { $('video_status').textContent += ' (transcribing and asking AI for suggestions; this may take a while)'; analysisTimer = setTimeout(refreshVideo, 2500); }
+        if (v.status === 'ready' || v.status === 'previewed' || v.status === 'posted') {
+          $('clip_editor').classList.remove('hide'); currentCandidates = v.candidates || []; renderCandidates(currentCandidates);
+          $('transcript_details').classList.toggle('hide', !(v.transcript || []).length);
+          $('transcript_text').textContent = (v.transcript || []).map(s => `[${formatTime(s.start)}–${formatTime(s.end)}] ${s.text}`).join('\n');
+          if (v.preview_ready) {
+            renderedRange = {start: Number(v.preview_start), end: Number(v.preview_end)};
+            $('clip_start').value = renderedRange.start.toFixed(2); $('clip_end').value = renderedRange.end.toFixed(2);
+            $('preview_video').src = `/api/videos/${activeVideoId}/preview?v=${Date.now()}`;
+            $('preview_video').classList.remove('hide'); $('post_clip_btn').disabled = false;
+          }
+        }
+        await loadVideoList();
+      } catch (e) { $('video_status').textContent = e.message }
+    }
+    function formatTime(seconds) { const n = Math.max(0, Math.floor(Number(seconds) || 0)); return `${Math.floor(n/60)}:${String(n%60).padStart(2,'0')}` }
+    function renderCandidates(items) {
+      $('candidate_list').innerHTML = items.length ? '<h3>AI clip suggestions</h3>' + items.map((c,i) => `<div class="st"><span class="sp"><b>${escapeHtml(c.title)}</b> · ${formatTime(c.start)}–${formatTime(c.end)} · score ${c.score}/10<br><small>${escapeHtml(c.reason)}</small></span><button class="g" onclick="selectCandidate(${i})">Use times</button></div>`).join('') : '<p class="mut">No suggestions returned. You can enter start/end times manually below.</p>';
+    }
+    function selectCandidate(index) {
+      const c = currentCandidates[index]; if (!c) return;
+      $('clip_start').value = Number(c.start).toFixed(2); $('clip_end').value = Number(c.end).toFixed(2); $('clip_title').value = c.title;
+      $('clip_message').textContent = c.reason; invalidatePreview(); $('clip_editor').classList.remove('hide');
+    }
+    function invalidatePreview() { renderedRange = null; $('post_clip_btn').disabled = true; $('preview_video').classList.add('hide'); }
+    async function analyzeVideo() {
+      if (!activeVideoId) return;
+      try {
+        $('video_status').textContent = 'Starting transcription and AI analysis…'; $('candidate_list').textContent = '';
+        $('clip_editor').classList.add('hide'); $('transcript_details').classList.add('hide'); invalidatePreview();
+        await api(`/api/videos/${activeVideoId}/analyze`, 'POST'); await refreshVideo();
+      }
+      catch (e) { $('video_status').textContent = e.message }
+    }
+    async function renderClipPreview() {
+      if (!activeVideoId) return;
+      const start = Number($('clip_start').value), end = Number($('clip_end').value);
+      $('clip_message').textContent = 'Rendering preview…'; $('preview_btn').disabled = true;
+      try {
+        await api(`/api/videos/${activeVideoId}/preview`, 'POST', {start, end});
+        renderedRange = {start, end}; $('preview_video').src = `/api/videos/${activeVideoId}/preview?v=${Date.now()}`;
+        $('preview_video').classList.remove('hide'); $('post_clip_btn').disabled = false; $('clip_message').textContent = 'Preview ready. Review it before posting.';
+        await loadVideoList();
+      } catch (e) { $('clip_message').textContent = e.message }
+      finally { $('preview_btn').disabled = false }
+    }
+    async function postApprovedClip() {
+      if (!activeVideoId || !renderedRange) return;
+      $('post_clip_btn').disabled = true; $('clip_message').textContent = 'Posting approved clip…';
+      try {
+        const r = await api(`/api/videos/${activeVideoId}/post`, 'POST', {
+          start: Number($('clip_start').value), end: Number($('clip_end').value),
+          title: $('clip_title').value, description: $('clip_description').value
+        });
+        $('post_result').innerHTML = Object.entries(r.results || {}).map(([platform, result]) => `<div>${escapeHtml(platform)}: ${result.ok ? 'posted' + (result.id ? ' (' + escapeHtml(result.id) + ')' : '') : 'failed — ' + escapeHtml(result.error || result.skipped || '')}</div>`).join('');
+        const results = Object.values(r.results || {}), allPosted = results.length > 0 && results.every(result => result.ok);
+        $('post_clip_btn').disabled = allPosted;
+        $('clip_message').textContent = allPosted ? 'Approved clip posted.' : (r.ok ? 'Some platforms failed; you can retry failed platforms.' : 'Posting failed; review the error and try again.');
+        await loadVideoList();
+      } catch (e) { $('clip_message').textContent = e.message; $('post_clip_btn').disabled = false }
+    }
+    async function deleteVideo() {
+      if (!activeVideoId || !confirm('Delete this uploaded video and its preview?')) return;
+      try { await api(`/api/videos/${activeVideoId}`, 'DELETE'); activeVideoId = null; activeVideo = null;
+        $('video_workflow').classList.add('hide'); $('clip_editor').classList.add('hide'); await loadVideoList();
+      } catch (e) { $('video_error').textContent = e.message }
+    }
+    $('clip_start').addEventListener('input', invalidatePreview); $('clip_end').addEventListener('input', invalidatePreview);
+    show((location.hash || '#dashboard').slice(1)); loadSettings(); loadAISettings(); loadVideoList(); setInterval(() => { if (!$('dashboard').classList.contains('hide')) refresh() }, 8000);
   </script>
 </body>
 
