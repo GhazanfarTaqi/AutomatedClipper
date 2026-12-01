@@ -133,7 +133,8 @@ def transcribe_video(video_path, work_dir, api_key, model):
     work_dir.mkdir(parents=True, exist_ok=True)
     pattern = work_dir / "audio_%04d.mp3"
     _run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path),
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+        "-filter_threads", "1", "-i", str(video_path),
         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k",
         "-f", "segment", "-segment_time", str(MAX_AUDIO_CHUNK_SECONDS),
         "-reset_timestamps", "1", str(pattern),
@@ -165,7 +166,8 @@ def transcribe_video(video_path, work_dir, api_key, model):
 def audio_peak_times(video_path):
     """Return sparse loudness peaks as weak cues, not clip decisions."""
     result = _run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video_path), "-vn",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-filter_threads", "1", "-i", str(video_path), "-vn",
         "-af", "aresample=8000,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:file=-",
         "-f", "null", "-",
     ])
@@ -203,7 +205,8 @@ def audio_peak_times(video_path):
 def scene_change_times(video_path):
     """Sample scene cuts with FFmpeg; these are supplemental visual cues."""
     result = _run([
-        "ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(video_path),
+        "ffmpeg", "-hide_banner", "-loglevel", "info", "-threads", "1",
+        "-filter_threads", "1", "-i", str(video_path),
         "-vf", "fps=2,scale=320:-1,select='gt(scene,0.35)',showinfo",
         "-an", "-f", "null", "-",
     ])
@@ -387,14 +390,18 @@ def analyze_video(video_path, work_dir, api_key, transcription_model, chat_model
 def render_vertical_clip(source, destination, start, end):
     duration = end - start
     vf = (
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];"
-        "[0:v]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[vout]"
+        "[0:v]split=2[bgsrc][fgsrc];"
+        "[bgsrc]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,"
+        "boxblur=12:2,scale=1080:1920[bg];"
+        "[fgsrc]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[vout]"
     )
     _run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
+        "-filter_threads", "1", "-filter_complex_threads", "1", "-ss", f"{start:.3f}",
         "-i", str(source), "-t", f"{duration:.3f}", "-filter_complex", vf,
-        "-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-map", "[vout]", "-map", "0:a?", "-c:v", "libx264", "-preset", "ultrafast",
+        "-threads:v", "1", "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        "-b:a", "96k", "-movflags", "+faststart",
         str(destination),
     ])
     return Path(destination)

@@ -620,17 +620,26 @@ def post_youtube(path, title, desc, privacy):
     req = yt.videos().insert(part="snippet,status", body={
         "snippet": {"title": title, "description": desc, "categoryId": "20"},
         "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False}},
-        media_body=MediaFileUpload(str(path), chunksize=-1, resumable=True))
+        # A finite resumable chunk avoids loading the entire video into memory.
+        media_body=MediaFileUpload(str(path), chunksize=8 * 1024 * 1024, resumable=True))
     resp = None
     while resp is None:
         _, resp = req.next_chunk()
     return resp["id"]
 
 def post_facebook(path, title, desc):
+    from requests_toolbelt.multipart.encoder import MultipartEncoder
+
     m = kv_get("meta")
     with open(path, "rb") as f:
-        r = requests.post(f"{GV}/{m['page_id']}/videos", data={"access_token": m["page_token"], "title": title,
-                          "description": desc}, files={"source": f}, timeout=600)
+        body = MultipartEncoder(fields={
+            "access_token": m["page_token"],
+            "title": title,
+            "description": desc,
+            "source": (path.name, f, "video/mp4"),
+        })
+        r = requests.post(f"{GV}/{m['page_id']}/videos", data=body,
+                          headers={"Content-Type": body.content_type}, timeout=600)
     r.raise_for_status()
     return r.json()["id"]
 
