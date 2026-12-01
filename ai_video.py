@@ -10,6 +10,7 @@ GROQ = "https://api.groq.com/openai/v1"
 TRANSCRIBE_MODEL_DEFAULT = "whisper-large-v3-turbo"
 CHAT_MODEL_DEFAULT = "openai/gpt-oss-20b"
 MAX_AUDIO_CHUNK_SECONDS = 600
+GROQ_STRICT_JSON_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
 
 
 def _run(command, *, timeout=3600):
@@ -69,6 +70,7 @@ def _parse_json_object(content):
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
     decoder = json.JSONDecoder()
+    first_object = None
     for index, character in enumerate(text):
         if character != "{":
             continue
@@ -77,7 +79,12 @@ def _parse_json_object(content):
         except ValueError:
             continue
         if isinstance(value, dict):
-            return value
+            if isinstance(value.get("clips"), list):
+                return value
+            if first_object is None:
+                first_object = value
+    if first_object is not None:
+        return first_object
     raise ValueError("No valid JSON object found in AI response")
 
 
@@ -243,16 +250,43 @@ def _chat_json(api_key, model, transcript_text, cues_text, duration):
         f"\nTimestamped transcript:\n{transcript_text}"
     )
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    for attempt in range(2):
+    formats = ["json_schema", "json_object", "text"] if model in GROQ_STRICT_JSON_MODELS else ["json_object", "text"]
+    schema = {
+        "type": "object",
+        "properties": {
+            "clips": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start": {"type": "number"},
+                        "end": {"type": "number"},
+                        "title": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "score": {"type": "integer"},
+                    },
+                    "required": ["start", "end", "title", "reason", "score"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["clips"],
+        "additionalProperties": False,
+    }
+
+    for output_format in formats:
         payload = {
             "model": model,
             "messages": messages,
             "temperature": 0.2,
             "max_completion_tokens": 1800,
         }
-        # Try Groq JSON mode first. Some model/prompt combinations fail its
-        # server-side validator; retry in text mode and parse the JSON ourselves.
-        if attempt == 0:
+        if output_format == "json_schema":
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "clip_suggestions", "strict": True, "schema": schema},
+            }
+        elif output_format == "json_object":
             payload["response_format"] = {"type": "json_object"}
         else:
             payload["messages"] = [
@@ -266,20 +300,33 @@ def _chat_json(api_key, model, transcript_text, cues_text, duration):
             timeout=(30, 180),
         )
         if not response.ok:
-            if attempt == 0 and _is_json_validation_error(response):
+            can_retry = output_format != "text" and _is_json_validation_error(response)
+            if output_format == "json_schema" and response.status_code == 400:
+                error_text = _groq_error(response).lower()
+                can_retry = can_retry or "schema" in error_text or "response_format" in error_text
+            if can_retry:
                 continue
             raise RuntimeError(f"Groq highlight analysis failed: {_groq_error(response)}")
         try:
             content = response.json()["choices"][0]["message"]["content"]
             result = _parse_json_object(content)
             if not isinstance(result.get("clips"), list):
+                # Accept common alternate array names from non-schema models.
+                for key in ("suggestions", "highlights", "clip_suggestions"):
+                    if isinstance(result.get(key), list):
+                        result = {"clips": result[key]}
+                        break
+            if not isinstance(result.get("clips"), list):
                 raise ValueError("JSON response is missing its clips array")
             return result
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            if attempt == 0:
+            if output_format != "text":
                 continue
-            raise RuntimeError("The selected AI model did not return usable clip suggestions") from exc
-    raise RuntimeError("Could not get JSON highlight suggestions from Groq")
+            raise RuntimeError(
+                "Groq returned a response that could not be parsed into clip suggestions. "
+                "Try another chat model or run the analysis again."
+            ) from exc
+    raise RuntimeError("Groq could not return clip suggestions in a supported JSON format")
 
 
 def suggest_candidates(transcript, duration, api_key, model, audio_peaks=None, scene_changes=None):
