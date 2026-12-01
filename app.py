@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 import requests
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from apscheduler.schedulers.background import BackgroundScheduler
 import ai_video
 
@@ -323,7 +324,11 @@ async def preview_video_clip(video_id: str, req: Request):
     start, end = validate_clip_range(job, await req.json())
     destination = media_preview_path(video_id)
     try:
-        ai_video.render_vertical_clip(media_video_path(job), destination, start, end)
+        # FFmpeg is CPU-heavy and blocking; keep it off the ASGI event loop so
+        # source/preview downloads and other requests continue during rendering.
+        await run_in_threadpool(
+            ai_video.render_vertical_clip, media_video_path(job), destination, start, end
+        )
     except (RuntimeError, subprocess.SubprocessError) as exc:
         raise HTTPException(500, f"Could not render preview: {str(exc)[:500]}") from exc
     update_media_job(video_id, status="previewed", preview_start=start, preview_end=end)
@@ -374,11 +379,15 @@ async def post_approved_video_clip(video_id: str, req: Request):
     for target in targets:
         try:
             if target == "youtube":
-                result = post_youtube(video_path, title, description, config["youtube_privacy"])
+                result = await run_in_threadpool(
+                    post_youtube, video_path, title, description, config["youtube_privacy"]
+                )
             elif target == "facebook":
-                result = post_facebook(video_path, title, description)
+                result = await run_in_threadpool(post_facebook, video_path, title, description)
             else:
-                result = post_instagram(video_path, f"{title}\n{description}".strip())
+                result = await run_in_threadpool(
+                    post_instagram, video_path, f"{title}\n{description}".strip()
+                )
             results[target] = {"ok": True, "id": result}
         except Exception as exc:
             results[target] = {"ok": False, "error": str(exc)[:500]}
