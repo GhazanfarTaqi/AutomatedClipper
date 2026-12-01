@@ -1,7 +1,8 @@
 # ClipBot Dashboard
 
 Local web app: manage streamers, connect YouTube / Facebook / Instagram, and run or schedule clip posting.
-
+## Environment Variables:
+1. CLIPBOT_BASE_URL = BASE_APP_DOMAIN | localhost:8000
 ## Run
 1. Install `ffmpeg` and `yt-dlp`, then `pip install -r requirements.txt`
 2. `uvicorn app:app --host 127.0.0.1 --port 8000`
