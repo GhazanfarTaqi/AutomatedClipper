@@ -514,7 +514,7 @@ def meta_login():
     st = secrets.token_urlsafe(16); oauth_states.add(st)
     q = urlencode({"client_id": cr["meta_app_id"], "redirect_uri": f"{BASE}/auth/meta/callback", "state": st,
                    "scope": "pages_show_list,pages_manage_posts,pages_read_engagement,instagram_basic,"
-                            "instagram_content_publish,business_management"})
+                            "pages_read_user_content,instagram_content_publish"})
     return RedirectResponse(f"https://www.facebook.com/v21.0/dialog/oauth?{q}")
 
 @app.get("/auth/meta/callback")
